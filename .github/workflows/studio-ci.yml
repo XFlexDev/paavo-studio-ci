@@ -1,0 +1,72 @@
+name: Roblox Studio smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  studio:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Roblox Studio
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item out -ItemType Directory -Force | Out-Null
+          $installer = Join-Path $env:RUNNER_TEMP 'RobloxStudioInstaller.exe'
+          Invoke-WebRequest 'https://setup.rbxcdn.com/RobloxStudioInstaller.exe' -OutFile $installer
+          $sig = Get-AuthenticodeSignature $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Roblox') {
+            throw "Installer signature invalid or unexpected publisher: $($sig.Status)"
+          }
+          Write-Host "Official signed installer verified"
+          $process = Start-Process $installer -PassThru
+          $deadline = (Get-Date).AddSeconds(150)
+          do {
+            $studio = Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($studio) { break }
+            Start-Sleep 3
+          } while ((Get-Date) -lt $deadline)
+          if (-not $studio) { throw 'Studio installation timed out' }
+          Write-Host "Installed $($studio.FullName)"
+          Write-Host "Version $($studio.VersionInfo.FileVersion)"
+          "STUDIO_EXE=$($studio.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Process RobloxStudioBeta,RobloxStudioInstaller -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+      - name: Run local Studio API smoke test
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testScript = (Resolve-Path smoke.luau).Path
+          $out = Join-Path (Resolve-Path out).Path 'studio-smoke.log'
+          $stdout=Join-Path (Resolve-Path out).Path 'stdout.log'
+          $stderr=Join-Path (Resolve-Path out).Path 'stderr.log'
+          # Documented Studio CLI. No sign-in tokens and no login bypass.
+          $args = @('--task','RunScript','--runScriptFile',"`"$testScript`"",'--outputFile',"`"$out`"",'--quitAfterExecution')
+          $proc = Start-Process -FilePath $env:STUDIO_EXE -ArgumentList $args -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          $deadline=(Get-Date).AddSeconds(85)
+          do {
+            if (Test-Path $out) {
+              if (Select-String -Path $out -Pattern 'STUDIO_SMOKE_PASS' -SimpleMatch -Quiet) {
+                Write-Host 'STUDIO_SMOKE_PASS'; exit 0
+              }
+            }
+            if ($proc.HasExited) { break }
+            Start-Sleep 3
+          } while ((Get-Date) -lt $deadline)
+          Get-Process RobloxStudioBeta -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (Test-Path $out) {
+            Write-Host 'Studio script result:'
+            Get-Content $out -Tail 40
+          }
+          throw 'No smoke-test success marker. Studio may require normal interactive login or an interactive desktop.'
+      - name: Upload smoke test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-smoke-logs
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
